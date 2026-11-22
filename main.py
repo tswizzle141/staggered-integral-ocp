@@ -1,21 +1,5 @@
-"""Compare SI-OCP and CUSUM control pipelines on shared quadrotor scenarios.
-
-Both pipelines and the shared plant are defined in this file. SI-OCP retains
-its baseline equations; CUSUM uses a wind observer and fixed hover tube MPC.
-No companion source folder, source extraction, or network download is needed.
-The default strong/mixed CUSUM profile uses empirically tuned simulation limits;
-select --cusum-profile original to reproduce the original limits.
-Solver defaults remain SI-OCP 300 and CUSUM 200 iterations, with no added CPU cap.
-
-Run: python main.py
-Default: 20 seconds of flight only (400 steps); no post-flight hover phase.
-Dependencies: numpy, scipy, casadi, torch, matplotlib, pillow.
-"""
-
 from __future__ import annotations
-
 import os
-
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
@@ -1284,7 +1268,22 @@ class FixedTubeMPC:
         self.center, self.estimate = op.parameter(8), op.parameter(3)
         self.ref = op.parameter(8, n + 1)
         self.input_ref = op.parameter(3, n)  # Deviation from hover, not absolute input.
-        op.subject_to(z[:, 0] == self.center)
+        self.recenter = getattr(cfg, "cusum_recenter", True)
+        if self.recenter:
+            # Mayne et al. (2004), P(x): x in z_0 + Z. Keep the SAME
+            # zonotope + ellipsoidal-tail enclosure used by the tightening.
+            # Coordinate bounds alone would admit errors outside Z.
+            self.membership = op.variable(tube.generators.shape[1])
+            self.tail = op.variable(8)
+            self.tail_factor = tube.tail_radius * np.linalg.cholesky(tube.pn_inv)
+            op.subject_to(op.bounded(-1, self.membership, 1))
+            op.subject_to(ca.sumsqr(self.tail) <= 1)
+            op.subject_to(
+                self.center - z[:, 0]
+                == tube.generators @ self.membership + self.tail_factor @ self.tail
+            )
+        else:
+            op.subject_to(z[:, 0] == self.center)
         self.hover_input = np.array([0.0, 0.0, 9.81])
         cost = 0.0
         for j in range(n):
@@ -1366,7 +1365,7 @@ class FixedTubeMPC:
             self.reference_state(t + j * DT)
             for j in range(self.cfg.cusum_horizon + 1)
         ]
-        self.op.set_value(self.center, center)
+        self.op.set_value(self.center, actual if self.recenter else center)
         self.op.set_value(self.estimate, estimate)
         self.op.set_value(self.ref, np.array(refs).T)
         # The decision v is relative to hover: v_ref = u_ref - u_hover.
@@ -1379,6 +1378,12 @@ class FixedTubeMPC:
             z, v = self.previous
             self.op.set_initial(self.z, np.column_stack([z[:, 1:], z[:, -1]]))
             self.op.set_initial(self.v, np.column_stack([v[:, 1:], v[:, -1]]))
+        if self.recenter:
+            if self.previous is None:
+                self.op.set_initial(self.z, np.tile(actual[:, None], (1, self.cfg.cusum_horizon + 1)))
+            else:
+                self.op.set_initial(self.membership, self.previous_membership)
+                self.op.set_initial(self.tail, self.previous_tail)
         tic = time.perf_counter()
         try:
             solution = self.op.solve()
@@ -1387,10 +1392,26 @@ class FixedTubeMPC:
             raise RuntimeError(f"CUSUM IPOPT status: {status}; {exc}") from exc
         elapsed = time.perf_counter() - tic
         self.previous = solution.value(self.z), solution.value(self.v)
+        selected_center = self.previous[0][:, 0] if self.recenter else center
+        self.last_center = selected_center.copy()
+        self.last_center_shift = float(np.linalg.norm(selected_center - center))
+        self.last_membership_residual = 0.0
+        if self.recenter:
+            self.previous_membership = solution.value(self.membership)
+            self.previous_tail = solution.value(self.tail)
+            reconstructed = (
+                self.tube.generators @ self.previous_membership
+                + self.tail_factor @ self.previous_tail
+            )
+            self.last_membership_residual = float(np.max(np.abs(actual - selected_center - reconstructed)))
+            if (self.last_membership_residual > 1e-6
+                    or np.max(np.abs(self.previous_membership)) > 1 + 1e-6
+                    or np.linalg.norm(self.previous_tail) > 1 + 1e-6):
+                raise RuntimeError("CUSUM optimized center is outside the fixed tube")
         virtual = self.previous[1][:, 0]
-        u = self.hover_input + virtual + self.tube.K @ (actual - center)
+        u = self.hover_input + virtual + self.tube.K @ (actual - selected_center)
         nominal_next = (
-            self.tube.A @ center + self.tube.B @ virtual + self.tube.D @ estimate
+            self.tube.A @ selected_center + self.tube.B @ virtual + self.tube.D @ estimate
         )
         return u, nominal_next, elapsed
 
@@ -1522,6 +1543,8 @@ def run_cusum(cfg, experiment, destination):
                 "event": int(event),
                 "fast_update": int(fast),
                 "cusum_statistic": statistic,
+                "center_shift_norm": controller.last_center_shift,
+                "center_membership_residual": controller.last_membership_residual,
                 "sampled_mismatch_ratio": float(ratios.max()),
                 "position_tube_ratio": float(
                     np.max(np.abs(e[:3]) / tube.state_margin[:3])
@@ -1560,6 +1583,7 @@ def run_cusum(cfg, experiment, destination):
             "fixed_state_margin": tube.state_margin.tolist(),
             "fixed_input_margin": tube.input_margin.tolist(),
             "fixed_sampled_w_max": tube.w_max.tolist(),
+            "cusum_recenter": controller.recenter,
         },
     )
 
@@ -1575,6 +1599,7 @@ STATE_MAX = np.array([20.0, 20.0, 1.2, 2.0, 2.0, 1.0, 0.6, 0.6])
 
 @dataclass(frozen=True)
 class SuiteConfig(Config):
+    cusum_recenter: bool = True
     trajectory: str = "circle"
     wind: str = "weak"
     line_length: float = 6.0
@@ -2085,6 +2110,10 @@ def main():
         default="all",
     )
     parser.add_argument("--duration", type=float, default=20.0)
+    parser.add_argument(
+        "--cusum-center", choices=("optimized", "propagated"), default="optimized",
+        help="CUSUM only: optimize initial tube center or reproduce the old propagated center",
+    )
     parser.add_argument("--seed", type=int, default=6886)
     parser.add_argument("--radius", type=float, default=1.0)
     parser.add_argument("--line-length", type=float, default=6.0)
@@ -2221,6 +2250,7 @@ def main():
         )
 
         cfg = SuiteConfig(
+            cusum_recenter=args.cusum_center == "optimized",
             seed=args.seed,
             flight_seconds=args.duration,
             radius=args.radius,
