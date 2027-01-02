@@ -217,7 +217,6 @@ __marimo__/
 .venv/
 __pycache__/
 output/
-output1811/
-output1911/
+artifacts/
 
 .DS_Store
